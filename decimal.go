@@ -1527,7 +1527,16 @@ func (d Decimal) PowInt32(e int32) (Decimal, error) {
 	dTrim := d.trimTrailingZeros()
 
 	if e < 0 {
+		// -int64(e) fits for MinInt32; negating the int32 itself does not.
+		if z, ok, err := powPrecOverflow(dTrim, -int64(e), true); ok {
+			return z, err
+		}
+
 		return dTrim.powIntInverse(int(-e)), nil
+	}
+
+	if z, ok, err := powPrecOverflow(dTrim, int64(e), false); ok {
+		return z, err
 	}
 
 	// e > 1 && d != 0
@@ -1540,7 +1549,11 @@ func (d Decimal) PowInt32(e int32) (Decimal, error) {
 	dBig := dTrim.coef.GetBig()
 
 	var factor int32
-	powPrecision := int32(dTrim.prec) * e
+	// prec*e fits in int32. powPrecOverflow already handled a larger product.
+	powPrecision64 := int64(dTrim.prec) * int64(e)
+
+	//nolint:gosec // powPrecision64 <= MaxInt32, so it fits in int32
+	powPrecision := int32(powPrecision64)
 	if powPrecision >= int32(defaultPrec) {
 		factor = powPrecision - int32(defaultPrec)
 		powPrecision = int32(defaultPrec)
@@ -1581,6 +1594,88 @@ func (d Decimal) powIntInverse(e int) Decimal {
 	}
 
 	return newDecimal(neg, bintFromBigInt(qBig), defaultPrec)
+}
+
+// powPrecOverflow handles d^exp (exp > 0) when prec*exp does not fit in int32.
+// inverse selects d^(-exp).
+//
+// ok is false when the product fits in int32 and the caller computes the power
+// as before. A larger product would make big.Int.Exp build 10 to a power near
+// 2^31, which does not finish. The truncated value is zero when no significant
+// digit falls inside defaultPrec; otherwise this returns errOverflow.
+func powPrecOverflow(d Decimal, exp int64, inverse bool) (Decimal, bool, error) {
+	if int64(d.prec)*exp <= int64(math.MaxInt32) {
+		return Decimal{}, false, nil
+	}
+
+	if powUnderflows(d, exp, inverse) {
+		return Zero, true, nil
+	}
+
+	return Decimal{}, true, errOverflow
+}
+
+// powUnderflows reports whether truncating d^exp (or d^(-exp) when inverse)
+// to defaultPrec fractional digits yields zero.
+//
+// d = coef/10^prec, so d^exp underflows when
+// coef < 10^prec * exp(-defaultPrec*ln(10)/exp). The inverse underflows when
+// coef is greater than 10^prec * exp(+defaultPrec*ln(10)/exp).
+// Caller guarantees prec*exp > MaxInt32, so defaultPrec*ln(10)/exp is tiny.
+func powUnderflows(d Decimal, exp int64, inverse bool) bool {
+	p10 := new(big.Int).Exp(bigTen, big.NewInt(int64(d.prec)), nil)
+	// Positive power compares against exp(-y); the inverse compares against exp(+y).
+	limit, errAbs := pow10Exp(p10, exp, !inverse)
+
+	return coefPastLimit(d.coef.GetBig(), limit, errAbs, inverse)
+}
+
+// coefPastLimit reports whether coef is strictly past limit by more than
+// errAbs. greater selects coef > limit; otherwise coef < limit.
+func coefPastLimit(coef *big.Int, limit, errAbs *big.Rat, greater bool) bool {
+	diff := new(big.Rat).Sub(new(big.Rat).SetInt(coef), limit)
+	if greater {
+		return diff.Cmp(errAbs) > 0
+	}
+
+	return diff.Cmp(new(big.Rat).Neg(errAbs)) < 0
+}
+
+// pow10Exp approximates p10 * exp(±y), y = defaultPrec*ln(10)/exp.
+// negative selects exp(-y). errAbs is an absolute bound on the error.
+func pow10Exp(p10 *big.Int, exp int64, negative bool) (val, errAbs *big.Rat) {
+	// ln(10) truncated toward zero after 40 decimal places:
+	// 0 < ln(10) - ln10Num/10^40 < 10^-40.
+	ln10Num, ok := new(big.Int).SetString("23025850929940456840179914546843642076011", 10)
+	if !ok {
+		panic("udecimal: ln(10) constant")
+	}
+
+	ln10Den := new(big.Int).Exp(big.NewInt(10), big.NewInt(40), nil)
+	den := new(big.Int).Mul(big.NewInt(exp), ln10Den)
+	y := new(big.Rat).SetFrac(new(big.Int).Mul(big.NewInt(int64(defaultPrec)), ln10Num), den)
+	dy := new(big.Rat).SetFrac(big.NewInt(int64(defaultPrec)), den)
+
+	z := new(big.Rat).Set(y)
+	if negative {
+		z.Neg(z)
+	}
+
+	// Taylor series for exp(z). y < 10^-6 whenever prec*exp > MaxInt32,
+	// so twelve terms leave a remainder far below dy.
+	sum := big.NewRat(1, 1)
+	term := big.NewRat(1, 1)
+	for k := int64(1); k <= 12; k++ {
+		term = new(big.Rat).Mul(term, z)
+		term = new(big.Rat).Quo(term, new(big.Rat).SetInt64(k))
+		sum = new(big.Rat).Add(sum, term)
+	}
+
+	val = new(big.Rat).Mul(new(big.Rat).SetInt(p10), sum)
+	// |exp(±yTrue) - exp(±y)| < dy * exp(|y|) < 2*dy.
+	errAbs = new(big.Rat).Mul(new(big.Rat).SetInt(p10), new(big.Rat).Mul(dy, big.NewRat(2, 1)))
+
+	return val, errAbs
 }
 
 func (d Decimal) tryPowIntU128(e int) (Decimal, error) {

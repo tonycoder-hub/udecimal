@@ -2889,6 +2889,29 @@ func TestPowInt32(t *testing.T) {
 		{"1.12345", 6, "2.0105852467366464616", nil},
 		{"1.12345", 7, "2.2587919954462854673", nil},
 		{"-1.12345", 4, "1.5929971334827095062", nil},
+		// prec*e overflows int32 (#63). Below 10^-defaultPrec the power is 0.
+		{"0.01", 1073741824, "0", nil},
+		{"0.01", 1073741825, "0", nil},
+		{"-0.01", 1073741824, "0", nil},
+		{"0.99", 1073741824, "0", nil},
+		{"0.001", 715827891, "0", nil},
+		{"0.0000001", 306783387, "0", nil},
+		{"0.0000000000000000001", 134217728, "0", nil},
+		// |d| > 1 grows; the same product overflow is errOverflow.
+		{"1.01", 1073741824, "0", errOverflow},
+		{"-1.01", 1073741825, "0", errOverflow},
+		{"1.0000000000000000001", 113025456, "0", errOverflow},
+		// A negative exponent swaps the two directions. MinInt32 negates
+		// outside int32, so the magnitude has to be taken in int64.
+		{"0.01", -1073741824, "0", errOverflow},
+		{"-0.01", -1073741825, "0", errOverflow},
+		{"0.01", math.MinInt32, "0", errOverflow},
+		{"1.25", -1073741824, "0", nil},
+		{"-1.25", -1073741824, "0", nil},
+		// Integers on either side of 10^19 * exp(-19*ln(10)/113025456).
+		// The high side still has a digit inside defaultPrec.
+		{"0.9999996129269471839", 113025456, "0", nil},
+		{"0.9999996129269471841", 113025456, "0", errOverflow},
 	}
 
 	for _, tc := range testcases {
@@ -2904,10 +2927,20 @@ func TestPowInt32(t *testing.T) {
 				return
 			}
 
+			require.NoError(t, err)
 			require.Equal(t, tc.want, b.String())
 
 			// make sure a is immutable
 			require.Equal(t, aStr, a.String())
+
+			// Shopspring builds the power by squaring and does not finish for
+			// an exponent this large. Div64 used to panic when a wrapped
+			// precision was larger than defaultPrec.
+			if tc.b > 1_000_000 || tc.b < -1_000_000 {
+				_, err = b.Div64(3)
+				require.NoError(t, err)
+				return
+			}
 
 			// cross check with shopspring/decimal
 			aa := decimal.RequireFromString(tc.a)
